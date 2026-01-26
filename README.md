@@ -42,6 +42,26 @@ Start the MCP server:
 python sci_hub_server.py
 ```
 
+## Usage with GitHub Copilot (VS Code)
+
+Add an MCP server configuration (e.g. in your workspace at `.vscode/mcp.json`):
+
+```json
+{
+  "servers": {
+    "scihub": {
+      "command": "python",
+      "args": [
+        "/home/echo_/Code/Python/Sci-Hub-MCP-Server/copilot_mcp_server.py"
+      ],
+      "env": {}
+    }
+  }
+}
+```
+
+Then install dependencies and restart the MCP server from VS Code.
+
 ## Usage with Claude Desktop
 
 Add this configuration to your `claude_desktop_config.json`:
@@ -53,7 +73,7 @@ Add this configuration to your `claude_desktop_config.json`:
   "mcpServers": {
     "scihub": {
       "command": "python",
-      "args": ["-m", "sci_hub_server.py"]
+      "args": ["sci_hub_server.py"]
       }
   }
 }
