@@ -60,3 +60,15 @@ Output (excerpt):
 - Sci-Hub mirrors tried and failed: "Server ... is down" / "Direct url could not be retrieved"
 - CrossRef returned metadata (status 200, title printed)
 <!-- ------ -->
+Great news — successful download! 🎉
+
+- I found a PDF link on https://sci-hub.box/ for DOI 10.1103/PhysRevD.53.5496 and downloaded it to:
+  paper_10.1103_PhysRevD.53.5496.pdf (size ~234 KB).
+
+What I did next:
+- Added a `preferred_host` parameter to `search_paper_by_doi` so you can prefer a working mirror such as `sci-hub.box`.
+- Implemented a direct-scrape fallback that parses the preferred host's page for an iframe/embed/pdf link when the SciHub client fails.
+- Made `download_paper` robust: if `SciHub.download` is unavailable, it falls back to a requests-based streaming download.
+- Updated test_download_doi.py to test the flow with `sci-hub.box` and saved the result.
+- Documented the result in history.md and pushed all changes to branch `copilot-mcp-integration`.
+<!-- ------ -->
