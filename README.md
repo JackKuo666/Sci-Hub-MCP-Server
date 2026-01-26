@@ -44,23 +44,35 @@ python sci_hub_server.py
 
 ## Usage with GitHub Copilot (VS Code)
 
-Add an MCP server configuration (e.g. in your workspace at `.vscode/mcp.json`):
+1. Install dependencies in a virtual environment:
+   ```bash
+   cd /path/to/Sci-Hub-MCP-Server
+   python -m venv .venv
+   source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+   pip install -r requirements.txt
+   ```
 
-```json
-{
-  "servers": {
-    "scihub": {
-      "command": "python",
-      "args": [
-        "/home/echo_/Code/Python/Sci-Hub-MCP-Server/copilot_mcp_server.py"
-      ],
-      "env": {}
-    }
-  }
-}
-```
+2. Add an MCP server configuration in your workspace at `.vscode/mcp.json`:
 
-Then install dependencies and restart the MCP server from VS Code.
+   ```json
+   {
+     "servers": {
+       "scihub": {
+         "command": "/absolute/path/to/Sci-Hub-MCP-Server/.venv/bin/python",
+         "args": [
+           "/absolute/path/to/Sci-Hub-MCP-Server/copilot_mcp_server.py"
+         ],
+         "env": {}
+       }
+     }
+   }
+   ```
+
+   **Note:** Use absolute paths for both the Python executable and the server script.
+
+3. Restart VS Code or reload the window to activate the MCP server.
+
+4. The Sci-Hub tools will now be available to GitHub Copilot in your workspace.
 
 ## Usage with Claude Desktop
 
