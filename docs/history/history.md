@@ -44,3 +44,17 @@ Once you reload VS Code, Copilot will have access to:
 
 Then you can test it by asking me things like: "Search Sci-Hub for papers about quantum computing"
 <!-- ------ -->
+## ✅ Test result — quick summary 🎯
+
+**Finding:** The repository's search/download flow ran correctly but Sci-Hub mirrors were unreachable, so the DOI search returned `status: not_found` and no PDF was downloaded.  
+**Good news:** CrossRef metadata lookup for DOI `10.1088/0264-9381/16/12/314` succeeded — title: *A `warp drive' with more reasonable total energy requirements* (IOP Publishing, issued 1999-11-10).
+
+## 🔍 What I ran
+- Test script: `tests/test_download_doi.py` (created in the repo).
+- Command used (from repo root):  
+  PYTHONPATH=. .venv/bin/python test_download_doi.py
+
+Output (excerpt):
+- Sci-Hub mirrors tried and failed: "Server ... is down" / "Direct url could not be retrieved"
+- CrossRef returned metadata (status 200, title printed)
+<!-- ------ -->
