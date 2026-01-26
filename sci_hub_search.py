@@ -13,10 +13,28 @@ def create_scihub_instance():
     sh.timeout = 30  # 增加超时时间到 30 秒
     return sh
 
-def search_paper_by_doi(doi):
-    """通过 DOI 在 Sci-Hub 上搜索论文"""
+def search_paper_by_doi(doi, preferred_host: str = None):
+    """通过 DOI 在 Sci-Hub 上搜索论文
+
+    Args:
+        doi (str): DOI string to search for.
+        preferred_host (str, optional): If provided, insert this host (e.g. 'sci-hub.box')
+            at the front of the Sci-Hub host list to try it first.
+    """
     sh = create_scihub_instance()
+
+    # If a preferred host is provided, ensure it is tried first
     try:
+        if preferred_host:
+            # SciHub uses plain hostnames in available_base_url_list
+            host = preferred_host
+            if preferred_host.startswith('http'):
+                # strip scheme if user passed full URL
+                host = preferred_host.split('://', 1)[1].rstrip('/')
+            if host not in sh.available_base_url_list:
+                sh.available_base_url_list.insert(0, host)
+            sh.current_base_url_index = 0
+
         result = sh.fetch(doi)
         return {
             'doi': doi,
@@ -27,7 +45,52 @@ def search_paper_by_doi(doi):
             'year': result.get('year', '')
         }
     except Exception as e:
+        # If a preferred host was specified, try a direct HTML scrape of that host
         print(f"搜索出错: {str(e)}")
+        if preferred_host:
+            try:
+                import requests
+                from bs4 import BeautifulSoup
+                host = preferred_host
+                if preferred_host.startswith('http'):
+                    host = preferred_host.split('://', 1)[1].rstrip('/')
+                url = f'https://{host}/{doi}'
+                print(f"Attempting direct scrape of {url}")
+                r = requests.get(url, timeout=30, verify=False)
+                if r.status_code == 200:
+                    s = BeautifulSoup(r.text, 'html.parser')
+                    # check iframe/embed/a tags for pdf links
+                    iframe = s.find('iframe')
+                    if iframe and iframe.get('src'):
+                        pdf_path = iframe['src']
+                    else:
+                        emb = s.find('embed')
+                        pdf_path = emb['src'] if emb and emb.get('src') else None
+                    if not pdf_path:
+                        for a in s.find_all('a'):
+                            href = a.get('href')
+                            if href and href.endswith('.pdf'):
+                                pdf_path = href
+                                break
+                    if pdf_path:
+                        # make absolute if necessary
+                        if pdf_path.startswith('/'):
+                            pdf_url = f'https://{host}{pdf_path}'
+                        elif pdf_path.startswith('http'):
+                            pdf_url = pdf_path
+                        else:
+                            pdf_url = f'https://{host}/{pdf_path}'
+                        return {
+                            'doi': doi,
+                            'pdf_url': pdf_url,
+                            'status': 'success',
+                            'title': '',
+                            'author': '',
+                            'year': ''
+                        }
+            except Exception as e2:
+                print(f"Preferred-host scrape failed: {e2}")
+
         return {
             'doi': doi,
             'status': 'not_found'
@@ -74,11 +137,31 @@ def search_papers_by_keyword(keyword, num_results=10):
     return papers
 
 def download_paper(pdf_url, output_path):
-    """下载论文 PDF"""
+    """下载论文 PDF
+
+    Robustly download a PDF URL. If the installed SciHub client exposes a
+    `download` method, use it; otherwise fall back to a direct HTTP GET.
+    """
     sh = SciHub()
     try:
-        sh.download(pdf_url, output_path)
-        return True
+        if hasattr(sh, 'download'):
+            sh.download(pdf_url, output_path)
+            return True
+        else:
+            # Fallback to requests
+            import requests
+            if pdf_url.startswith('/'):
+                # No host provided; this should not normally happen but handle safely
+                raise ValueError('Relative PDF URL provided without host')
+            r = requests.get(pdf_url, stream=True, timeout=60, verify=False)
+            if r.status_code == 200:
+                with open(output_path, 'wb') as f:
+                    for chunk in r.iter_content(8192):
+                        f.write(chunk)
+                return True
+            else:
+                print(f"下载失败: HTTP {r.status_code}")
+                return False
     except Exception as e:
         print(f"下载出错: {str(e)}")
         return False

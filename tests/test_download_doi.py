@@ -1,11 +1,16 @@
 import os
 from sci_hub_search import search_paper_by_doi, download_paper
+import os
 
-DOI = "10.1088/0264-9381/16/12/314"
+# Test DOI
+DOI = "10.1103/PhysRevD.53.5496"
+# Prefer the working mirror
+PREFERRED_HOST = 'sci-hub.box'
+
 
 def main():
-    print(f"Searching for DOI: {DOI}")
-    res = search_paper_by_doi(DOI)
+    print(f"Searching for DOI: {DOI} (preferred host: {PREFERRED_HOST})")
+    res = search_paper_by_doi(DOI, preferred_host=PREFERRED_HOST)
     print("Search result:", res)
 
     if res.get('status') != 'success':
