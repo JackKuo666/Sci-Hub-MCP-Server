@@ -50,7 +50,9 @@ Then you can test it by asking me things like: "Search Sci-Hub for papers about 
 **Good news:** CrossRef metadata lookup for DOI `10.1088/0264-9381/16/12/314` succeeded — title: *A `warp drive' with more reasonable total energy requirements* (IOP Publishing, issued 1999-11-10).
 
 ## 🔍 What I ran
-- Test script: `tests/test_download_doi.py` (created in the repo).
+- Test script: `tests/test_download_doi.py`
+  - Verified download of DOI `10.1103/PhysRevD.53.5496` using `sci-hub.box` mirror; saved to `downloads/paper_10.1103_PhysRevD.53.5496.pdf`
+  - Added `preferred_host` parameter to `search_paper_by_doi` and a robust `download_paper` fallback (requests-based) (created in the repo).
 - Command used (from repo root):  
   PYTHONPATH=. .venv/bin/python test_download_doi.py
 
