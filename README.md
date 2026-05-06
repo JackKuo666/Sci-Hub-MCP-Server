@@ -18,7 +18,7 @@ The Sci-Hub MCP Server provides a bridge between AI assistants and Sci-Hub's rep
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.13
 - FastMCP library
 
 ### Installation
@@ -31,7 +31,7 @@ The Sci-Hub MCP Server provides a bridge between AI assistants and Sci-Hub's rep
 
 2. Install the required dependencies:
    ```
-   pip install -r requirements.txt
+   uv sync
    ```
 
 ## 📊 Usage
@@ -39,43 +39,62 @@ The Sci-Hub MCP Server provides a bridge between AI assistants and Sci-Hub's rep
 Start the MCP server:
 
 ```bash
-python sci_hub_server.py
+uv run python sci_hub_server.py
+```
+
+Configure the Sci-Hub mirror with `SCIHUB_BASE_URL`:
+
+```bash
+SCIHUB_BASE_URL=https://sci-hub.su uv run python sci_hub_server.py
 ```
 
 ## Usage with Claude Desktop
 
-Add this configuration to your `claude_desktop_config.json`:
+After this repository is pushed to GitHub, add this configuration to your `claude_desktop_config.json`. Claude Desktop will use `uvx` to install and run the MCP server directly from GitHub, so a local clone is not required.
 
-(Mac OS)
-
-```json
-{
-  "mcpServers": {
-    "scihub": {
-      "command": "python",
-      "args": ["-m", "sci_hub_server.py"]
-      }
-  }
-}
-```
-
-(Windows version):
+macOS:
 
 ```json
 {
   "mcpServers": {
     "scihub": {
-      "command": "C:\\Users\\YOUR\\PATH\\miniconda3\\envs\\mcp_server\\python.exe",
+      "command": "uvx",
       "args": [
-        "D:\\code\\YOUR\\PATH\\Sci-Hub-MCP-Server\\sci_hub_server.py"
+        "--from",
+        "git+https://github.com/JackKuo666/Sci-Hub-MCP-Server.git",
+        "sci-hub-mcp-server"
       ],
-      "env": {},
-      "disabled": false,
-      "autoApprove": []
+      "env": {
+        "SCIHUB_BASE_URL": "https://sci-hub.su"
+      }
     }
   }
 }
 ```
+
+Windows:
+
+```json
+{
+  "mcpServers": {
+    "scihub": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/ip01/Sci-Hub-MCP-Server.git",
+        "sci-hub-mcp-server"
+      ],
+      "env": {
+        "SCIHUB_BASE_URL": "https://sci-hub.su"
+      }
+    }
+  }
+}
+```
+
+`SCIHUB_BASE_URL` is optional. If it is not set, the server defaults to `https://sci-hub.su`. Set it to another mirror URL if needed, for example `https://sci-hub.se`.
+
+To force Claude Desktop to pick up a newer commit after you push changes, restart Claude Desktop. If `uvx` keeps using a cached build, add `"-U"` before `"--from"` in the `args` list.
 
 ## 🛠 MCP Tools
 
@@ -132,8 +151,7 @@ Can you show me the metadata for the paper with DOI 10.1038/nature09492?
 - Python 3.10+
 - FastMCP
 - requests
-- bs4
-- scihub
+- beautifulsoup4
 
 ## 🤝 Contributing
 

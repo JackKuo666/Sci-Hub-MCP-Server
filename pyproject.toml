@@ -1,0 +1,19 @@
+[project]
+name = "sci-hub-mcp-server"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "beautifulsoup4>=4.13.0",
+    "fastmcp>=3.2.4",
+    "requests>=2.31.0",
+]
+
+[project.scripts]
+sci-hub-mcp-server = "sci_hub_server:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["sci_hub_server", "sci_hub_search"]

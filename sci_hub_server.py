@@ -155,7 +155,10 @@ async def get_paper_metadata(doi: str) -> Dict[str, Any]:
     except Exception as e:
         return {"error": f"An error occurred while getting metadata: {str(e)}"}
 
-if __name__ == "__main__":
+def main() -> None:
     logging.info("Starting Sci-Hub MCP Server")
-    # Initialize and run the server
     mcp.run(transport='stdio')
+
+
+if __name__ == "__main__":
+    main()
