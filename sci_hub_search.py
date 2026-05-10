@@ -1,21 +1,115 @@
-from scihub import SciHub
-import re
-import os
+import logging
 import urllib3
 import requests
+from bs4 import BeautifulSoup
 
-# 禁用 HTTPS 证书验证警告
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-def create_scihub_instance():
-    """创建 SciHub 实例并配置"""
-    sh = SciHub()
-    sh.timeout = 30  # 增加超时时间到 30 秒
-    return sh
+logging.basicConfig()
+logger = logging.getLogger('scihub')
+logger.setLevel(logging.DEBUG)
+
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:149.0) Gecko/20100101 Firefox/149.0'
+}
+SCIHUB_URLS = ["sci-hub.ru"]
+RETRY_TIMES = 3
+
+
+class SciHub:
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers = HEADERS
+        self.urls = SCIHUB_URLS
+        self.current_idx = 0
+        self.tries = 0
+
+    @property
+    def base_url(self):
+        return f'https://{self.urls[self.current_idx]}/'
+
+    def _next_url(self):
+        self.current_idx += 1
+        if self.current_idx >= len(self.urls):
+            raise Exception("No more Sci-Hub mirrors available")
+
+    def fetch(self, identifier, retries=RETRY_TIMES):
+        for attempt in range(retries):
+            self.tries += 1
+            logger.info(f'{self.tries} Downloading with {self.base_url}')
+            try:
+                url = self._get_direct_url(identifier)
+                if url is None:
+                    self._next_url()
+                    continue
+
+                logger.info(f'direct_url = {url}')
+                res = self.session.get(url, verify=False, timeout=30)
+
+                content_type = res.headers.get('Content-Type', '')
+                if 'application/pdf' not in content_type and not url.lower().endswith('.pdf'):
+                    logger.error('CAPTCHA needed')
+                    self._next_url()
+                    continue
+
+                return {'pdf': res.content, 'url': url}
+
+            except requests.exceptions.ConnectionError:
+                logger.error(f'{self.urls[self.current_idx]} cannot access, changing')
+                self._next_url()
+            except requests.exceptions.RequestException as e:
+                return {'err': f'Failed to fetch {identifier}: {e}'}
+
+        raise Exception(f"Failed after {retries} retries")
+
+    def _get_direct_url(self, identifier):
+        id_type = self._classify(identifier)
+        if id_type == 'url-direct':
+            return identifier
+        return self._search_direct_url(identifier)
+
+    def _search_direct_url(self, identifier):
+        logger.debug(f'Pinging {self.base_url}')
+        try:
+            ping = self.session.get(self.base_url, timeout=5, verify=False)
+            if ping.status_code != 200:
+                logger.error(f'Server {self.base_url} is down')
+                return None
+        except requests.exceptions.RequestException:
+            logger.error(f'Server {self.base_url} is down')
+            return None
+
+        logger.info(f'Server {self.base_url} is up')
+        url = self.base_url + identifier
+        logger.info(f'scihub url {url}')
+        res = self.session.get(url, verify=False, timeout=15)
+
+        logger.debug('Scraping scihub site')
+        s = BeautifulSoup(res.content, 'html.parser')
+        for tag_name in ('iframe', 'object', 'embed'):
+            tag = s.find(tag_name)
+            if tag:
+                src = tag.get('src') or tag.get('data')
+                if src:
+                    logger.info(f'{tag_name} found in scihub\'s html')
+                    if src.startswith('//'):
+                        return 'https:' + src
+                    if src.startswith('/'):
+                        return 'https://' + self.urls[self.current_idx] + src
+                    return src
+        return None
+
+    def _classify(self, identifier):
+        if identifier.startswith('http://') or identifier.startswith('https://'):
+            return 'url-direct' if identifier.endswith('pdf') else 'url-non-direct'
+        elif identifier.isdigit():
+            return 'pmid'
+        return 'doi'
+
 
 def search_paper_by_doi(doi):
-    """通过 DOI 在 Sci-Hub 上搜索论文"""
-    sh = create_scihub_instance()
+    """Search for a paper on Sci-Hub by DOI"""
+    sh = SciHub()
     try:
         result = sh.fetch(doi)
         return {
@@ -27,7 +121,7 @@ def search_paper_by_doi(doi):
             'year': result.get('year', '')
         }
     except Exception as e:
-        print(f"搜索出错: {str(e)}")
+        print(f"Search error: {str(e)}")
         return {
             'doi': doi,
             'status': 'not_found'
@@ -75,10 +169,16 @@ def search_papers_by_keyword(keyword, num_results=10):
 
 def download_paper(pdf_url, output_path):
     """下载论文 PDF"""
-    sh = SciHub()
     try:
-        sh.download(pdf_url, output_path)
-        return True
+        # Strip anchor fragments (e.g. #navpanes=0&view=FitH)
+        url = pdf_url.split('#')[0]
+        r = requests.get(url, verify=False, timeout=30,
+                         headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/115.0'})
+        if r.status_code == 200 and len(r.content) > 100:
+            with open(output_path, 'wb') as f:
+                f.write(r.content)
+            return True
+        return False
     except Exception as e:
         print(f"下载出错: {str(e)}")
         return False
