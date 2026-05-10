@@ -75,10 +75,16 @@ def search_papers_by_keyword(keyword, num_results=10):
 
 def download_paper(pdf_url, output_path):
     """下载论文 PDF"""
-    sh = SciHub()
     try:
-        sh.download(pdf_url, output_path)
-        return True
+        # Strip anchor fragments (e.g. #navpanes=0&view=FitH)
+        url = pdf_url.split('#')[0]
+        r = requests.get(url, verify=False, timeout=30,
+                         headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/115.0'})
+        if r.status_code == 200 and len(r.content) > 100:
+            with open(output_path, 'wb') as f:
+                f.write(r.content)
+            return True
+        return False
     except Exception as e:
         print(f"下载出错: {str(e)}")
         return False
