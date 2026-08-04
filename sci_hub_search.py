@@ -1,83 +1,174 @@
-from scihub import SciHub
-import re
 import os
+import re
 import urllib3
 import requests
+from bs4 import BeautifulSoup
 
 # 禁用 HTTPS 证书验证警告
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-def create_scihub_instance():
-    """创建 SciHub 实例并配置"""
-    sh = SciHub()
-    sh.timeout = 30  # 增加超时时间到 30 秒
-    return sh
+# Working mirrors as of 2026-08. The old `scihub` pip package pinned dead hosts
+# (sci-hub.tw / sci-hub.is), so mirrors are handled here directly. Override with
+# a comma-separated SCIHUB_MIRRORS environment variable if these rotate again.
+DEFAULT_MIRRORS = [
+    "https://sci-hub.ru",
+    "https://sci-hub.st",
+    "https://sci-hub.se",
+]
 
-def search_paper_by_doi(doi):
-    """通过 DOI 在 Sci-Hub 上搜索论文"""
-    sh = create_scihub_instance()
-    try:
-        result = sh.fetch(doi)
-        return {
-            'doi': doi,
-            'pdf_url': result['url'],
-            'status': 'success',
-            'title': result.get('title', ''),
-            'author': result.get('author', ''),
-            'year': result.get('year', '')
-        }
-    except Exception as e:
-        print(f"搜索出错: {str(e)}")
-        return {
-            'doi': doi,
-            'status': 'not_found'
-        }
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+}
+
+TIMEOUT = 30
+
+
+def get_mirrors():
+    """返回镜像列表，可通过 SCIHUB_MIRRORS 环境变量覆盖"""
+    env = os.environ.get("SCIHUB_MIRRORS", "").strip()
+    if env:
+        return [m.strip().rstrip("/") for m in env.split(",") if m.strip()]
+    return DEFAULT_MIRRORS
+
+
+def _absolutize(url, mirror):
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("/"):
+        return mirror + url
+    return url
+
+
+def _parse_article_page(html, mirror):
+    """从 Sci-Hub 文章页面提取 PDF 链接和元数据
+
+    Current mirrors expose the PDF via a <meta name="citation_pdf_url"> tag;
+    older page layouts used an <embed>/<iframe> or an onclick download button,
+    kept here as fallbacks.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+
+    pdf_url = None
+    meta_pdf = soup.find("meta", attrs={"name": "citation_pdf_url"})
+    if meta_pdf and meta_pdf.get("content"):
+        pdf_url = meta_pdf["content"]
+    if not pdf_url:
+        emb = soup.find("embed") or soup.find("iframe")
+        if emb and emb.get("src"):
+            pdf_url = emb["src"]
+    if not pdf_url:
+        btn = soup.find("button", onclick=True)
+        if btn:
+            match = re.search(r"location\.href='([^']+)'", btn["onclick"])
+            if match:
+                pdf_url = match.group(1)
+    if pdf_url:
+        pdf_url = _absolutize(pdf_url.split("#")[0], mirror)
+
+    def _meta(name):
+        tag = soup.find("meta", attrs={"name": name})
+        return tag["content"].strip() if tag and tag.get("content") else ""
+
+    authors = [t["content"].strip() for t in soup.find_all("meta", attrs={"name": "citation_author"}) if t.get("content")]
+
+    metadata = {
+        "title": _meta("citation_title"),
+        "author": "; ".join(authors),
+        "year": _meta("citation_publication_date"),
+    }
+    return pdf_url, metadata
+
+
+def search_paper_by_doi(doi, attempts=2):
+    """通过 DOI 在 Sci-Hub 上搜索论文
+
+    Mirrors occasionally serve a transient page without the PDF link, so the
+    mirror list is tried up to `attempts` times before giving up.
+    """
+    last_error = None
+    for mirror in get_mirrors() * max(1, attempts):
+        try:
+            resp = requests.get(f"{mirror}/{doi}", headers=HEADERS, timeout=TIMEOUT, verify=False)
+            if resp.status_code != 200 or len(resp.text) < 200:
+                last_error = f"{mirror} returned HTTP {resp.status_code}"
+                continue
+            pdf_url, metadata = _parse_article_page(resp.text, mirror)
+            if not pdf_url:
+                last_error = f"{mirror} has no PDF for this DOI"
+                continue
+            return {
+                "doi": doi,
+                "pdf_url": pdf_url,
+                "status": "success",
+                "title": metadata["title"],
+                "author": metadata["author"],
+                "year": metadata["year"],
+            }
+        except requests.RequestException as e:
+            last_error = f"{mirror}: {e}"
+            continue
+    print(f"搜索出错: {last_error}")
+    return {
+        "doi": doi,
+        "status": "not_found",
+        "error": last_error or "no mirror produced a PDF link",
+    }
+
 
 def search_paper_by_title(title):
-    """通过标题在 Sci-Hub 上搜索论文"""
-    # 由于 SciHub 包不支持 search 方法，我们改用 DOI 搜索
-    # 首先尝试从 CrossRef 获取 DOI
+    """通过标题在 Sci-Hub 上搜索论文（先经 CrossRef 找 DOI）"""
     try:
         url = f"https://api.crossref.org/works?query.title={title}&rows=1"
-        response = requests.get(url)
+        response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
         if response.status_code == 200:
             data = response.json()
-            if data['message']['items']:
-                doi = data['message']['items'][0]['DOI']
+            if data["message"]["items"]:
+                doi = data["message"]["items"][0]["DOI"]
                 return search_paper_by_doi(doi)
     except Exception as e:
         print(f"CrossRef 搜索出错: {str(e)}")
-    
+
     return {
-        'title': title,
-        'status': 'not_found'
+        "title": title,
+        "status": "not_found",
     }
+
 
 def search_papers_by_keyword(keyword, num_results=10):
     """通过关键词搜索论文，返回元数据列表"""
-    # 使用 CrossRef API 进行搜索
     papers = []
     try:
         url = f"https://api.crossref.org/works?query={keyword}&rows={num_results}"
-        response = requests.get(url)
+        response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
         if response.status_code == 200:
             data = response.json()
-            for item in data['message']['items']:
-                doi = item.get('DOI')
+            for item in data["message"]["items"]:
+                doi = item.get("DOI")
                 if doi:
                     result = search_paper_by_doi(doi)
-                    if result['status'] == 'success':
+                    if result["status"] == "success":
                         papers.append(result)
     except Exception as e:
         print(f"搜索出错: {str(e)}")
-    
+
     return papers
 
+
 def download_paper(pdf_url, output_path):
-    """下载论文 PDF"""
-    sh = SciHub()
+    """下载论文 PDF（pdf_url 来自 search_paper_by_doi 的结果）"""
     try:
-        sh.download(pdf_url, output_path)
+        resp = requests.get(pdf_url, headers=HEADERS, timeout=90, verify=False)
+        if resp.status_code != 200:
+            print(f"下载出错: HTTP {resp.status_code}")
+            return False
+        if resp.content[:4] != b"%PDF":
+            print("下载出错: 返回内容不是 PDF（可能是验证码页面）")
+            return False
+        with open(output_path, "wb") as f:
+            f.write(resp.content)
         return True
     except Exception as e:
         print(f"下载出错: {str(e)}")
@@ -87,50 +178,13 @@ def download_paper(pdf_url, output_path):
 if __name__ == "__main__":
     print("Sci-Hub 论文搜索测试\n")
 
-    # 1. DOI 搜索测试
-    print("1. 通过 DOI 搜索论文")
-    test_doi = "10.1002/jcad.12075"  # 一篇神经科学相关的论文
+    test_doi = "10.1190/1.1443518"  # Ikelle et al. 1993, Geophysics
     result = search_paper_by_doi(test_doi)
-    
-    if result['status'] == 'success':
-        print(f"标题: {result['title']}")
-        print(f"作者: {result['author']}")
-        print(f"年份: {result['year']}")
-        print(f"PDF URL: {result['pdf_url']}")
-        
-        # 尝试下载论文
+    print(result)
+
+    if result["status"] == "success":
         output_file = f"paper_{test_doi.replace('/', '_')}.pdf"
-        if download_paper(result['pdf_url'], output_file):
+        if download_paper(result["pdf_url"], output_file):
             print(f"论文已下载到: {output_file}")
         else:
             print("论文下载失败")
-    else:
-        print(f"未找到 DOI 为 {test_doi} 的论文")
-
-    # 2. 标题搜索测试
-    print("\n2. 通过标题搜索论文")
-    test_title = "Choosing Assessment Instruments for Posttraumatic Stress Disorder Screening and Outcome Research"
-    result = search_paper_by_title(test_title)
-    
-    if result['status'] == 'success':
-        print(f"DOI: {result['doi']}")
-        print(f"作者: {result['author']}")
-        print(f"年份: {result['year']}")
-        print(f"PDF URL: {result['pdf_url']}")
-    else:
-        print(f"未找到标题为 '{test_title}' 的论文")
-
-    # 3. 关键词搜索测试
-    print("\n3. 通过关键词搜索论文")
-    test_keyword = "artificial intelligence medicine 2023"
-    papers = search_papers_by_keyword(test_keyword, num_results=3)
-    
-    for i, paper in enumerate(papers, 1):
-        print(f"\n论文 {i}:")
-        print(f"标题: {paper['title']}")
-        print(f"DOI: {paper['doi']}")
-        print(f"作者: {paper['author']}")
-        print(f"年份: {paper['year']}")
-        if paper.get('pdf_url'):
-            print(f"PDF URL: {paper['pdf_url']}")
-

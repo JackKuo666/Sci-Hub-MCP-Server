@@ -19,7 +19,7 @@ The Sci-Hub MCP Server provides a bridge between AI assistants and Sci-Hub's rep
 ### Prerequisites
 
 - Python 3.10+
-- FastMCP library
+- mcp (Model Context Protocol SDK) >= 2.0.0
 
 ### Installation
 
@@ -52,9 +52,11 @@ Add this configuration to your `claude_desktop_config.json`:
 {
   "mcpServers": {
     "scihub": {
-      "command": "python",
-      "args": ["-m", "sci_hub_server.py"]
-      }
+      "command": "/Users/YOUR/PATH/Sci-Hub-MCP-Server/.venv/bin/python",
+      "args": [
+        "/Users/YOUR/PATH/Sci-Hub-MCP-Server/sci_hub_server.py"
+      ]
+    }
   }
 }
 ```
@@ -75,6 +77,27 @@ Add this configuration to your `claude_desktop_config.json`:
     }
   }
 }
+```
+
+## Usage with Claude Code
+
+You can register the server with the [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI using `claude mcp add`. Point it at the Python interpreter inside this project's virtual environment so the `mcp`, `requests`, `bs4`, and `scihub` dependencies are available:
+
+```bash
+claude mcp add scihub -- /absolute/path/to/Sci-Hub-MCP-Server/.venv/bin/python /absolute/path/to/Sci-Hub-MCP-Server/sci_hub_server.py
+```
+
+This registers the server at `local` scope (available only to you, in the current project). Use `-s user` to make it available across all your projects, or `-s project` to share it with collaborators via a `.mcp.json` file checked into the repo:
+
+```bash
+claude mcp add scihub -s user -- /absolute/path/to/Sci-Hub-MCP-Server/.venv/bin/python /absolute/path/to/Sci-Hub-MCP-Server/sci_hub_server.py
+```
+
+Verify it's registered and reachable:
+
+```bash
+claude mcp list
+claude mcp get scihub
 ```
 
 ## 🛠 MCP Tools
@@ -124,16 +147,34 @@ Can you show me the metadata for the paper with DOI 10.1038/nature09492?
 
 ## 📁 Project Structure
 
-- `sci_hub_server.py`: The main MCP server implementation using FastMCP
+- `sci_hub_server.py`: The main MCP server implementation using `mcp.server.mcpserver.MCPServer`
 - `sci_hub_search.py`: Contains the logic for searching Sci-Hub and retrieving paper information
 
 ## 🔧 Dependencies
 
 - Python 3.10+
-- FastMCP
+- mcp (Model Context Protocol SDK)
 - requests
 - bs4
-- scihub
+
+> The previously used `scihub` pip package has been dropped: it pins dead
+> mirrors (sci-hub.tw / sci-hub.is). Mirror handling now lives in
+> `sci_hub_search.py` directly.
+
+## 🌐 Mirrors
+
+Default mirrors (as of 2026-08): `sci-hub.ru`, `sci-hub.st`, `sci-hub.se`.
+If they rotate, override without touching code via a comma-separated
+environment variable:
+
+```bash
+export SCIHUB_MIRRORS="https://sci-hub.ru,https://sci-hub.st"
+```
+
+PDF links are resolved from the article page's `citation_pdf_url` meta tag,
+with legacy `<embed>`/`<iframe>`/download-button layouts as fallbacks. If you
+edit the mirror list while the MCP server is running, restart it to pick up
+the change.
 
 ## 🤝 Contributing
 
