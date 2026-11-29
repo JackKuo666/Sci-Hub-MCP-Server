@@ -1,148 +1,111 @@
 # Sci-Hub MCP Server
 
-[![smithery badge](https://smithery.ai/badge/@JackKuo666/sci-hub-mcp-server)](https://smithery.ai/server/@JackKuo666/sci-hub-mcp-server)
+An MCP server that lets AI assistants search and download academic papers via Sci-Hub.
 
-🔍 Enable AI assistants to search, access, and analyze academic papers through Sci-Hub using a simple MCP interface.
+## Installation
 
-The Sci-Hub MCP Server provides a bridge between AI assistants and Sci-Hub's repository of academic literature through the Model Context Protocol (MCP). It allows AI models to search for scientific articles by DOI, title, or keywords, access their metadata, and download PDFs in a programmatic way.
-
-## ✨ Core Features
-
-- 🔎 Paper Search by DOI: Find papers using their Digital Object Identifier ✅
-- 🔍 Paper Search by Title: Locate papers using their full or partial title ✅
-- 🔑 Paper Search by Keyword: Discover papers related to specific research areas ✅
-- 📊 Metadata Access: Retrieve detailed metadata for specific papers ✅
-- 📄 PDF Download: Download full-text PDF content when available ✅
-
-## 🚀 Quick Start
-
-### Prerequisites
-
-- Python 3.10+
-- FastMCP library
-
-### Installation
-
-1. Clone the repository:
-   ```
-   git clone https://github.com/JackKuo666/Sci-Hub-MCP-Server.git
-   cd Sci-Hub-MCP-Server
-   ```
-
-2. Install the required dependencies:
-   ```
-   pip install -r requirements.txt
-   ```
-
-## 📊 Usage
-
-Start the MCP server:
+**One command** — installs `sci-hub-mcp` globally with an isolated environment (no cloning needed):
 
 ```bash
-python sci_hub_server.py
+curl -fsSL https://raw.githubusercontent.com/riichard/Sci-Hub-MCP-Server/main/install.sh | bash
 ```
 
-## Usage with Claude Desktop
+This requires [uv](https://astral.sh/uv). If you don't have it, the script installs it automatically. It also auto-configures Claude Desktop if it's installed.
 
-Add this configuration to your `claude_desktop_config.json`:
+### Manual install (alternative)
 
-(Mac OS)
+```bash
+uv tool install "sci-hub-mcp-server @ git+https://github.com/riichard/Sci-Hub-MCP-Server"
+```
+
+## Running the server
+
+### Claude Desktop (stdio — recommended)
+
+The server is launched automatically by Claude Desktop on demand — no service needed. Add to `claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
     "scihub": {
-      "command": "python",
-      "args": ["-m", "sci_hub_server.py"]
-      }
-  }
-}
-```
-
-(Windows version):
-
-```json
-{
-  "mcpServers": {
-    "scihub": {
-      "command": "C:\\Users\\YOUR\\PATH\\miniconda3\\envs\\mcp_server\\python.exe",
-      "args": [
-        "D:\\code\\YOUR\\PATH\\Sci-Hub-MCP-Server\\sci_hub_server.py"
-      ],
-      "env": {},
-      "disabled": false,
-      "autoApprove": []
+      "command": "sci-hub-mcp",
+      "args": ["--transport", "stdio"]
     }
   }
 }
 ```
 
-## 🛠 MCP Tools
+### Persistent HTTP service (auto-starts on login)
 
-The Sci-Hub MCP Server provides the following tools:
+To run a persistent server that starts automatically on macOS login:
 
-1. `search_scihub_by_doi`: Search for a paper on Sci-Hub using its DOI (Digital Object Identifier).
-2. `search_scihub_by_title`: Search for a paper on Sci-Hub using its title.
-3. `search_scihub_by_keyword`: Search for papers on Sci-Hub using a keyword.
-4. `download_scihub_pdf`: Download a paper PDF from Sci-Hub.
-5. `get_paper_metadata`: Get metadata information for a paper using its DOI.
-
-### Searching Papers by DOI
-
-You can ask the AI assistant to search for papers using DOI:
-```
-Can you search Sci-Hub for the paper with DOI 10.1038/nature09492?
+```bash
+curl -fsSL https://raw.githubusercontent.com/riichard/Sci-Hub-MCP-Server/main/install.sh | bash -s -- --service
 ```
 
-### Searching Papers by Title
+This installs a macOS LaunchAgent. The server runs at `http://127.0.0.1:7337/mcp` and restarts automatically if it crashes.
 
-You can search for papers using their title:
-```
-Can you find the paper titled "Choosing Assessment Instruments for Posttraumatic Stress Disorder Screening and Outcome Research" on Sci-Hub?
-```
+```bash
+# Stop the service
+launchctl unload ~/Library/LaunchAgents/com.riichard.sci-hub-mcp.plist
 
-### Searching Papers by Keyword
-
-You can search for papers related to specific keywords:
-```
-Can you search Sci-Hub for recent papers about artificial intelligence in medicine?
+# View logs
+tail -f ~/Library/Logs/sci-hub-mcp.log
 ```
 
-### Downloading Papers
+### Other transports
 
-Once you have found a paper, you can download it:
-```
-Can you download the PDF for this paper to my_paper.pdf?
-```
-
-### Getting Paper Metadata
-
-You can request metadata for a paper using its DOI:
-```
-Can you show me the metadata for the paper with DOI 10.1038/nature09492?
+```bash
+sci-hub-mcp --transport sse --host 0.0.0.0 --port 7337
 ```
 
-## 📁 Project Structure
+All flags can also be set via environment variables: `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_STREAMABLE_HTTP_PATH`, `MCP_SSE_PATH`, `MCP_MESSAGE_PATH`.
 
-- `sci_hub_server.py`: The main MCP server implementation using FastMCP
-- `sci_hub_search.py`: Contains the logic for searching Sci-Hub and retrieving paper information
+## Mirror configuration
 
-## 🔧 Dependencies
+Sci-Hub mirrors go down frequently. Configure fallbacks with environment variables:
 
-- Python 3.10+
-- FastMCP
-- requests
-- bs4
-- scihub
+| Variable | Default | Description |
+|---|---|---|
+| `SCIHUB_BASE_URL` | `https://sci-hub.ren` | Primary mirror |
+| `SCIHUB_BASE_URLS` | — | Comma-separated additional mirrors |
+| `SCIHUB_PROXY` | — | Proxy URL (e.g. `socks5://127.0.0.1:9050`) |
+| `SCIHUB_COOKIE` | — | Cookie header (e.g. `cf_clearance=...` for Cloudflare) |
+| `SCIHUB_TIMEOUT_SECONDS` | `20` | Request timeout |
+| `SCIHUB_HTTP_CLIENT` | auto | `curl_cffi` or `requests` |
+| `SCIHUB_DOWNLOAD_DIR` | `~/Downloads` | Fallback download directory |
 
-## 🤝 Contributing
+Example:
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+```bash
+SCIHUB_BASE_URL=https://sci-hub.se SCIHUB_TIMEOUT_SECONDS=30 python sci_hub_server.py
+```
 
-## 📄 License
+## Tools
 
-This project is licensed under the MIT License.
+| Tool | Description |
+|---|---|
+| `search_scihub_by_doi` | Find a paper by DOI |
+| `search_scihub_by_title` | Find a paper by title (resolves DOI via CrossRef) |
+| `search_scihub_by_keyword` | Search papers by keyword (returns metadata + PDF URLs where available) |
+| `download_scihub_pdf` | Download a PDF to a local path |
+| `get_paper_metadata` | Get metadata for a paper by DOI |
 
-## ⚠️ Disclaimer
+## Docker
 
-This tool is for research purposes only. Please respect copyright laws and use this tool responsibly. The authors do not endorse or encourage any copyright infringement.
+```bash
+docker build -t sci-hub-mcp .
+docker run -p 7337:7337 sci-hub-mcp
+```
+
+## Contributing
+
+PRs welcome. This is a community-maintained fork of [JackKuo666/Sci-Hub-MCP-Server](https://github.com/JackKuo666/Sci-Hub-MCP-Server).
+
+## License
+
+MIT
+
+## Disclaimer
+
+For research purposes only. Respect copyright laws and use responsibly.
