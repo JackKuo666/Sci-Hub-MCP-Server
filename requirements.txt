@@ -1,5 +1,5 @@
 requests>=2.31.0
 bs4>=0.0.1
-mcp>=0.1.0
+fastmcp>=4.1.8
 scihub
 curl-cffi>=0.14.0

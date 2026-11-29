@@ -1,10 +1,14 @@
+import ipaddress
 import logging
+import math
 import os
 import re
-from urllib.parse import unquote, urljoin, urlparse
+import secrets
+import socket
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests
-import urllib3
+import urllib3  # noqa: F401  (kept as a dependency of requests; warnings are NOT suppressed)
 from bs4 import BeautifulSoup
 from scihub import SciHub
 
@@ -13,11 +17,12 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     curl_requests = None
 
-# Disable HTTPS certificate verification warnings because some mirrors use broken TLS chains.
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-DEFAULT_SCIHUB_BASE_URL = "https://sci-hub.ren"
+DEFAULT_SCIHUB_BASE_URL = "https://sci-hub.fr"
 DEFAULT_TIMEOUT_SECONDS = 20.0
+MAX_TIMEOUT_SECONDS = 120.0
+MAX_NUM_RESULTS = 100
+MAX_REDIRECTS = 5
+DEFAULT_MAX_PDF_BYTES = 200 * 1024 * 1024
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -47,12 +52,17 @@ def _normalize_mirror(value):
     if not raw:
         return ""
 
-    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
-    host = (parsed.netloc or parsed.path or "").strip().strip("/")
-    if not host:
+    if "\\" in raw or "\x00" in raw or any(ch.isspace() for ch in raw):
         return ""
 
-    return host.split("/")[0]
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.netloc or parsed.path or "").strip().strip("/")
+    # Host only: drop path, then any userinfo ("user:pass@") before the host.
+    host = host.split("/")[0].rsplit("@", 1)[-1]
+    if not host or ".." in host:
+        return ""
+
+    return host
 
 
 def _parse_bool_env(name, default):
@@ -62,15 +72,100 @@ def _parse_bool_env(name, default):
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _tls_verify():
+    """TLS certificate verification; disable only explicitly via SCIHUB_TLS_VERIFY=0."""
+    return _parse_bool_env("SCIHUB_TLS_VERIFY", True)
+
+
+def _get_max_pdf_bytes():
+    raw = os.getenv("SCIHUB_MAX_PDF_BYTES")
+    if not raw:
+        return DEFAULT_MAX_PDF_BYTES
+    try:
+        value = int(raw)
+        if value <= 0:
+            raise ValueError("max bytes must be positive")
+        return value
+    except ValueError:
+        LOGGER.warning("Invalid SCIHUB_MAX_PDF_BYTES=%r. Falling back to %d", raw, DEFAULT_MAX_PDF_BYTES)
+        return DEFAULT_MAX_PDF_BYTES
+
+
+class UnsafeURLError(requests.exceptions.RequestException):
+    """Raised when a URL (or redirect target) is not a public http(s) URL."""
+
+
+def _is_public_ip(value):
+    try:
+        ip = ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_global and not ip.is_multicast
+
+
+def _is_public_http_url(url):
+    """True only for http(s) URLs without userinfo whose host resolves exclusively to public IPs."""
+    try:
+        parsed = urlparse(url or "")
+        if parsed.scheme not in {"http", "https"}:
+            return False
+        if "@" in parsed.netloc or "\\" in parsed.netloc:
+            return False
+        host = (parsed.hostname or "").strip().rstrip(".").lower()
+        if not host or host == "localhost" or host.endswith(".localhost"):
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return _is_public_ip(host)
+    except ValueError:
+        pass
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, OSError):
+        return False
+    addresses = {info[4][0] for info in infos}
+    return bool(addresses) and all(_is_public_ip(address) for address in addresses)
+
+
+def _safe_request(session, method, url, **kwargs):
+    """Issue a request, following redirects manually and validating every hop is a public URL.
+
+    Note: DNS is resolved here for validation and again by the HTTP client, so a DNS-rebinding
+    race is not fully closed; use network egress controls for stronger isolation.
+    """
+    current = url
+    for _ in range(MAX_REDIRECTS + 1):
+        if not _is_public_http_url(current):
+            raise UnsafeURLError("blocked_non_public_url")
+        response = session.request(method, current, allow_redirects=False, verify=_tls_verify(), **kwargs)
+        location = response.headers.get("location")
+        if response.status_code not in {301, 302, 303, 307, 308} or not location:
+            return response
+        response.close()
+        current = urljoin(current, location)
+        if response.status_code in {301, 302, 303}:
+            method = "get"
+            kwargs.pop("data", None)
+    raise UnsafeURLError("too_many_redirects")
+
+
 def _get_timeout():
     raw = os.getenv("SCIHUB_TIMEOUT_SECONDS")
     if not raw:
         return DEFAULT_TIMEOUT_SECONDS
     try:
         timeout = float(raw)
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
-        return timeout
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite")
+        return min(timeout, MAX_TIMEOUT_SECONDS)
     except ValueError:
         LOGGER.warning("Invalid SCIHUB_TIMEOUT_SECONDS=%r. Falling back to %.1f", raw, DEFAULT_TIMEOUT_SECONDS)
         return DEFAULT_TIMEOUT_SECONDS
@@ -115,8 +210,8 @@ def _sanitize_filename(name):
 def _default_download_dir():
     configured = os.getenv("SCIHUB_DOWNLOAD_DIR", "").strip()
     if configured:
-        return os.path.abspath(os.path.expanduser(configured))
-    return os.path.join(os.path.expanduser("~"), "Downloads")
+        return os.path.realpath(os.path.expanduser(configured))
+    return os.path.realpath(os.path.join(os.path.expanduser("~"), "Downloads"))
 
 
 def _looks_like_vm_path(path):
@@ -124,34 +219,64 @@ def _looks_like_vm_path(path):
     return normalized.startswith("/home/claude/") or normalized.startswith("/sessions/")
 
 
+def _is_within(root, path):
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:
+        return False
+
+
 def _prepare_output_path(output_path, pdf_url):
+    """Resolve a safe, not-yet-existing target path confined to the download root.
+
+    The root is SCIHUB_DOWNLOAD_DIR (default ~/Downloads). Relative paths resolve under it.
+    Raises ValueError/FileExistsError/OSError instead of writing outside the root,
+    through symlinks, or over existing files.
+    """
     requested = (output_path or "").strip()
+    if "\x00" in requested or "\x00" in (pdf_url or ""):
+        raise ValueError("NUL characters are not allowed in output_path or pdf_url")
+    if ".." in re.split(r"[\\/]", requested):
+        raise ValueError("'..' segments are not allowed in output_path")
+
+    root = _default_download_dir()
+    os.makedirs(root, exist_ok=True)
+    root = os.path.realpath(root)
+
     parsed = urlparse(pdf_url or "")
     fallback_name = _sanitize_filename(os.path.basename(parsed.path) or "paper.pdf")
 
     if not requested:
-        target = os.path.join(_default_download_dir(), fallback_name)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        return target
+        candidate = os.path.join(root, fallback_name)
+    elif _looks_like_vm_path(requested):
+        candidate = os.path.join(root, _sanitize_filename(os.path.basename(requested)))
+    else:
+        expanded = os.path.expanduser(requested)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(root, expanded)
+        candidate = os.path.abspath(expanded)
+        if not os.path.basename(candidate):
+            raise ValueError("output_path must include a file name")
+        candidate = os.path.join(os.path.dirname(candidate), _sanitize_filename(os.path.basename(candidate)))
 
-    if _looks_like_vm_path(requested):
-        target = os.path.join(_default_download_dir(), _sanitize_filename(os.path.basename(requested)))
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        return target
+    if os.path.islink(candidate):
+        raise ValueError("output_path must not be a symbolic link")
 
-    target = os.path.abspath(os.path.expanduser(requested))
-    parent = os.path.dirname(target) or "."
-    try:
-        os.makedirs(parent, exist_ok=True)
-        test_path = os.path.join(parent, f".__scihub_write_test_{os.getpid()}")
-        with open(test_path, "wb"):
-            pass
-        os.remove(test_path)
-        return target
-    except OSError:
-        fallback = os.path.join(_default_download_dir(), _sanitize_filename(os.path.basename(target) or fallback_name))
-        os.makedirs(os.path.dirname(fallback), exist_ok=True)
-        return fallback
+    parent = os.path.realpath(os.path.dirname(candidate))
+    if not _is_within(root, parent):
+        raise ValueError(f"output_path must be inside the download directory ({root})")
+    target = os.path.join(parent, os.path.basename(candidate))
+    if target == root or not _is_within(root, target):
+        raise ValueError(f"output_path must be a file inside the download directory ({root})")
+    if os.path.lexists(target):
+        raise FileExistsError(f"Refusing to overwrite existing path: {target}")
+
+    os.makedirs(parent, exist_ok=True)
+    test_path = os.path.join(root, f".__scihub_write_test_{os.getpid()}")
+    with open(test_path, "wb"):
+        pass
+    os.remove(test_path)
+    return target
 
 
 def _get_configured_mirrors():
@@ -171,8 +296,9 @@ def _get_configured_mirrors():
     include_defaults = _parse_bool_env("SCIHUB_INCLUDE_DEFAULT_MIRRORS", False)
     if include_defaults:
         for candidate in SciHub().available_base_url_list:
-            if candidate not in mirrors:
-                mirrors.append(candidate)
+            normalized = _normalize_mirror(candidate)
+            if normalized and normalized not in mirrors:
+                mirrors.append(normalized)
 
     return mirrors
 
@@ -277,39 +403,78 @@ def _is_probably_pdf_response(response):
 
 def _validate_pdf_candidate(session, pdf_url, timeout):
     try:
-        response = session.get(pdf_url, timeout=timeout, verify=False, stream=True, allow_redirects=True)
+        response = _safe_request(session, "get", pdf_url, timeout=timeout, stream=True)
     except requests.exceptions.RequestException as exc:
         return "", f"candidate_request_error:{type(exc).__name__}"
 
-    if _is_cloudflare_challenge(response):
-        return "", "candidate_cloudflare_challenge"
-    if _is_probably_pdf_response(response):
-        return pdf_url, "ok"
-    return "", f"candidate_not_pdf_status_{response.status_code}"
+    try:
+        if _is_cloudflare_challenge(response):
+            return "", "candidate_cloudflare_challenge"
+        if _is_probably_pdf_response(response):
+            return pdf_url, "ok"
+        return "", f"candidate_not_pdf_status_{response.status_code}"
+    finally:
+        response.close()
 
 
 def _download_candidate_to_file(session, pdf_url, output_path, timeout):
-    response = session.get(pdf_url, timeout=timeout, verify=False, stream=True, allow_redirects=True)
-    if _is_cloudflare_challenge(response):
-        return False, "cloudflare_challenge"
-    if response.status_code >= 400:
-        return False, f"http_{response.status_code}"
+    response = _safe_request(session, "get", pdf_url, timeout=timeout, stream=True)
+    try:
+        if _is_cloudflare_challenge(response):
+            return False, "cloudflare_challenge"
+        if response.status_code >= 400:
+            return False, f"http_{response.status_code}"
 
-    first_chunk = b""
-    with open(output_path, "wb") as handle:
-        for chunk in response.iter_content(chunk_size=8192):
-            if not chunk:
-                continue
+        max_bytes = _get_max_pdf_bytes()
+        try:
+            declared = int(response.headers.get("content-length", "") or 0)
+        except ValueError:
+            declared = 0
+        if declared > max_bytes:
+            return False, "too_large"
+
+        parent = os.path.dirname(output_path)
+        temp_path = os.path.join(parent, f".{os.getpid()}.{secrets.token_hex(8)}.scihub.part")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(temp_path, flags, 0o600)
+        try:
+            first_chunk = b""
+            written = 0
+            with os.fdopen(fd, "wb") as handle:
+                for chunk in response.iter_content(chunk_size=8192):
+                    if not chunk:
+                        continue
+                    if not first_chunk:
+                        first_chunk = chunk
+                        if not first_chunk.startswith(b"%PDF"):
+                            return False, "not_pdf_content"
+                    written += len(chunk)
+                    if written > max_bytes:
+                        return False, "too_large"
+                    handle.write(chunk)
+
             if not first_chunk:
-                first_chunk = chunk
-            handle.write(chunk)
-
-    if first_chunk and not first_chunk.startswith(b"%PDF"):
-        return False, "not_pdf_content"
-    return True, "ok"
+                return False, "empty_response"
+            if os.path.islink(output_path) or os.path.lexists(output_path):
+                return False, "output_path_exists"
+            os.replace(temp_path, output_path)
+            temp_path = None
+            return True, "ok"
+        finally:
+            if temp_path is not None:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+    finally:
+        response.close()
 
 
 def _try_identifier_with_mirror(session, mirror_host, identifier, timeout):
+    mirror_host = _normalize_mirror(mirror_host)
+    if not mirror_host or not _is_public_http_url(f"https://{mirror_host}/"):
+        return "", "mirror_not_public"
+
     endpoints = [
         ("get", f"https://{mirror_host}/{identifier}", None),
         ("post", f"https://{mirror_host}/", {"request": identifier}),
@@ -319,9 +484,9 @@ def _try_identifier_with_mirror(session, mirror_host, identifier, timeout):
     for method, url, payload in endpoints:
         try:
             if method == "get":
-                response = session.get(url, timeout=timeout, verify=False, allow_redirects=True)
+                response = _safe_request(session, "get", url, timeout=timeout)
             else:
-                response = session.post(url, data=payload, timeout=timeout, verify=False, allow_redirects=True)
+                response = _safe_request(session, "post", url, data=payload, timeout=timeout)
         except requests.exceptions.RequestException as exc:
             last_reason = f"request_error:{type(exc).__name__}"
             continue
@@ -366,10 +531,34 @@ def _resolve_pdf_url(identifier):
     return "", "", errors
 
 
+def _crossref_title(item):
+    titles = item.get("title")
+    return titles[0] if titles else ""
+
+
+def _crossref_year(item):
+    for field in ("published-print", "published-online", "issued"):
+        date_parts = item.get(field, {}).get("date-parts", [])
+        if date_parts and date_parts[0]:
+            return str(date_parts[0][0])
+    return ""
+
+
+def _crossref_authors(item):
+    authors = []
+    for author in item.get("author", []):
+        given = (author.get("given") or "").strip()
+        family = (author.get("family") or "").strip()
+        full = " ".join(part for part in [given, family] if part).strip()
+        if full:
+            authors.append(full)
+    return ", ".join(authors)
+
+
 def _get_crossref_metadata(doi):
     try:
         response = requests.get(
-            f"https://api.crossref.org/works/{doi}",
+            f"https://api.crossref.org/works/{quote(doi, safe='')}",
             timeout=15,
             headers={"User-Agent": os.getenv("SCIHUB_USER_AGENT", DEFAULT_USER_AGENT)},
         )
@@ -377,29 +566,10 @@ def _get_crossref_metadata(doi):
             return {}
 
         payload = response.json().get("message", {})
-        title = ""
-        if payload.get("title"):
-            title = payload["title"][0]
-
-        year = ""
-        for field in ("published-print", "published-online", "issued"):
-            date_parts = payload.get(field, {}).get("date-parts", [])
-            if date_parts and date_parts[0]:
-                year = str(date_parts[0][0])
-                break
-
-        authors = []
-        for item in payload.get("author", []):
-            given = (item.get("given") or "").strip()
-            family = (item.get("family") or "").strip()
-            full = " ".join(part for part in [given, family] if part).strip()
-            if full:
-                authors.append(full)
-
         return {
-            "title": title,
-            "author": ", ".join(authors),
-            "year": year,
+            "title": _crossref_title(payload),
+            "author": _crossref_authors(payload),
+            "year": _crossref_year(payload),
         }
     except Exception as exc:
         LOGGER.debug("CrossRef metadata lookup failed for DOI %s: %s", doi, exc)
@@ -446,7 +616,8 @@ def search_paper_by_title(title):
     """Search by title via CrossRef DOI lookup then Sci-Hub DOI resolution."""
     try:
         response = requests.get(
-            f"https://api.crossref.org/works?query.title={title}&rows=1",
+            "https://api.crossref.org/works",
+            params={"query.title": title, "rows": 1},
             timeout=15,
             headers={"User-Agent": os.getenv("SCIHUB_USER_AGENT", DEFAULT_USER_AGENT)},
         )
@@ -470,9 +641,11 @@ def search_papers_by_keyword(keyword, num_results=10):
     """Search keyword via CrossRef and resolve each DOI through Sci-Hub."""
     papers = []
     try:
-        fetch_rows = min(max(int(num_results) * 4, int(num_results), 20), 100)
+        num_results = max(1, min(int(num_results), MAX_NUM_RESULTS))
+        fetch_rows = min(max(num_results * 4, 20), 100)
         response = requests.get(
-            f"https://api.crossref.org/works?query={keyword}&rows={fetch_rows}",
+            "https://api.crossref.org/works",
+            params={"query": keyword, "rows": fetch_rows},
             timeout=20,
             headers={"User-Agent": os.getenv("SCIHUB_USER_AGENT", DEFAULT_USER_AGENT)},
         )
@@ -482,30 +655,11 @@ def search_papers_by_keyword(keyword, num_results=10):
                 doi = item.get("DOI")
                 if not doi:
                     continue
-                title = ""
-                if item.get("title"):
-                    title = item["title"][0]
-
-                year = ""
-                for field in ("published-print", "published-online", "issued"):
-                    date_parts = item.get(field, {}).get("date-parts", [])
-                    if date_parts and date_parts[0]:
-                        year = str(date_parts[0][0])
-                        break
-
-                authors = []
-                for author in item.get("author", []):
-                    given = (author.get("given") or "").strip()
-                    family = (author.get("family") or "").strip()
-                    full = " ".join(part for part in [given, family] if part).strip()
-                    if full:
-                        authors.append(full)
-
                 base = {
                     "doi": doi,
-                    "title": title,
-                    "author": ", ".join(authors),
-                    "year": year,
+                    "title": _crossref_title(item),
+                    "author": _crossref_authors(item),
+                    "year": _crossref_year(item),
                     "status": "metadata_only",
                 }
 
@@ -531,6 +685,10 @@ def search_papers_by_keyword(keyword, num_results=10):
     return papers
 
 
+def _with_fragment_stripped(url):
+    return [url, url.split("#", 1)[0]]
+
+
 def download_paper(pdf_url, output_path):
     """Download PDF from resolved Sci-Hub PDF URL."""
     session = _build_session()
@@ -539,16 +697,14 @@ def download_paper(pdf_url, output_path):
     candidates = []
 
     if pdf_url:
-        candidates.append(pdf_url)
-        candidates.append(pdf_url.split("#", 1)[0])
+        candidates.extend(_with_fragment_stripped(pdf_url))
 
     doi = _extract_doi_from_url(pdf_url)
     if doi:
         refreshed = search_paper_by_doi(doi)
         refreshed_url = refreshed.get("pdf_url", "")
         if refreshed_url:
-            candidates.append(refreshed_url)
-            candidates.append(refreshed_url.split("#", 1)[0])
+            candidates.extend(_with_fragment_stripped(refreshed_url))
 
     # If a non-PDF Sci-Hub page URL is provided, resolve from identifier/path.
     parsed = urlparse(pdf_url or "")
@@ -557,17 +713,10 @@ def download_paper(pdf_url, output_path):
         if identifier:
             resolved, _mirror, _errors = _resolve_pdf_url(unquote(identifier))
             if resolved:
-                candidates.append(resolved)
-                candidates.append(resolved.split("#", 1)[0])
+                candidates.extend(_with_fragment_stripped(resolved))
 
     # Deduplicate while preserving order.
-    deduped_candidates = []
-    for candidate in candidates:
-        normalized = (candidate or "").strip()
-        if not normalized:
-            continue
-        if normalized not in deduped_candidates:
-            deduped_candidates.append(normalized)
+    deduped_candidates = list(dict.fromkeys(c for c in ((cand or "").strip() for cand in candidates) if c))
 
     errors = []
     try:

@@ -2,10 +2,23 @@ import argparse
 import asyncio
 import logging
 import os
-from typing import Any, Dict, List
+from typing import Any
 
-from mcp.server.fastmcp import FastMCP
-from sci_hub_search import download_paper, search_paper_by_doi, search_paper_by_title, search_papers_by_keyword
+import fastmcp
+import uvicorn
+from fastmcp import FastMCP
+from starlette.applications import Starlette
+from starlette.routing import Mount
+from sci_hub_search import (
+    MAX_NUM_RESULTS,
+    download_paper,
+    search_paper_by_doi,
+    search_paper_by_title,
+    search_papers_by_keyword,
+)
+
+# Upper bound for a single tool call's wall-clock time (seconds).
+TOOL_TIMEOUT_SECONDS = 300.0
 
 def _read_log_level() -> int:
     raw = os.getenv("MCP_LOG_LEVEL", "ERROR").upper()
@@ -23,14 +36,22 @@ def _read_int_env(name: str, fallback: int) -> int:
     if value is None:
         return fallback
     try:
-        return int(value)
+        parsed = int(value)
     except ValueError:
         logging.warning("Invalid %s value %r. Falling back to %d.", name, value, fallback)
         return fallback
+    if parsed < 1:
+        logging.warning("Non-positive %s value %r. Falling back to %d.", name, value, fallback)
+        return fallback
+    return parsed
 
 
 def _normalize_path(path: str, trailing_slash: bool = False) -> str:
     normalized = path if path.startswith("/") else f"/{path}"
+    if any(ch in normalized for ch in ("\\", "\x00", "?", "#")) or "//" in normalized:
+        raise ValueError(f"Invalid URL path {path!r}")
+    if ".." in normalized.split("/"):
+        raise ValueError(f"Invalid URL path {path!r}")
     if trailing_slash and not normalized.endswith("/"):
         return f"{normalized}/"
     if not trailing_slash and normalized != "/" and normalized.endswith("/"):
@@ -59,17 +80,11 @@ DEFAULT_STREAMABLE_HTTP_PATH = _normalize_path(os.getenv("MCP_STREAMABLE_HTTP_PA
 DEFAULT_MOUNT_PATH = os.getenv("MCP_MOUNT_PATH") or None
 
 # Initialize FastMCP server
-mcp = FastMCP(
-    "scihub",
-    host=DEFAULT_HOST,
-    port=DEFAULT_PORT,
-    sse_path=DEFAULT_SSE_PATH,
-    message_path=DEFAULT_MESSAGE_PATH,
-    streamable_http_path=DEFAULT_STREAMABLE_HTTP_PATH,
-)
+mcp = FastMCP("scihub")
+fastmcp.settings.deprecation_warnings = False
 
-@mcp.tool()
-async def search_scihub_by_doi(doi: str) -> Dict[str, Any]:
+@mcp.tool
+def search_scihub_by_doi(doi: str) -> dict[str, Any]:
     logging.info(f"Searching for paper with DOI: {doi}")
     """
     Search for a paper on Sci-Hub using its DOI (Digital Object Identifier).
@@ -89,13 +104,12 @@ async def search_scihub_by_doi(doi: str) -> Dict[str, Any]:
             - error: Error message if search failed
     """
     try:
-        result = await asyncio.to_thread(search_paper_by_doi, doi)
-        return result
+        return search_paper_by_doi(doi)
     except Exception as e:
-        return {"error": f"An error occurred while searching by DOI: {str(e)}"}
+        return {"error": f"An error occurred while searching by DOI: {e}"}
 
-@mcp.tool()
-async def search_scihub_by_title(title: str) -> Dict[str, Any]:
+@mcp.tool
+def search_scihub_by_title(title: str) -> dict[str, Any]:
     logging.info(f"Searching for paper with title: {title}")
     """
     Search for a paper on Sci-Hub using its title.
@@ -114,13 +128,12 @@ async def search_scihub_by_title(title: str) -> Dict[str, Any]:
             - error: Error message if search failed
     """
     try:
-        result = await asyncio.to_thread(search_paper_by_title, title)
-        return result
+        return search_paper_by_title(title)
     except Exception as e:
-        return {"error": f"An error occurred while searching by title: {str(e)}"}
+        return {"error": f"An error occurred while searching by title: {e}"}
 
-@mcp.tool()
-async def search_scihub_by_keyword(keyword: str, num_results: int = 10) -> List[Dict[str, Any]]:
+@mcp.tool
+def search_scihub_by_keyword(keyword: str, num_results: int = 10) -> list[dict[str, Any]]:
     logging.info(f"Searching for papers with keyword: {keyword}, number of results: {num_results}")
     """
     Search for papers on Sci-Hub using a keyword.
@@ -142,13 +155,13 @@ async def search_scihub_by_keyword(keyword: str, num_results: int = 10) -> List[
             - error: Error message if search failed
     """
     try:
-        results = await asyncio.to_thread(search_papers_by_keyword, keyword, num_results)
-        return results
+        num_results = max(1, min(int(num_results), MAX_NUM_RESULTS))
+        return search_papers_by_keyword(keyword, num_results)
     except Exception as e:
-        return [{"error": f"An error occurred while searching by keyword: {str(e)}"}]
+        return [{"error": f"An error occurred while searching by keyword: {e}"}]
 
-@mcp.tool()
-async def download_scihub_pdf(pdf_url: str, output_path: str) -> str:
+@mcp.tool(timeout=TOOL_TIMEOUT_SECONDS)
+def download_scihub_pdf(pdf_url: str, output_path: str) -> str:
     logging.info(f"Attempting to download PDF from {pdf_url} to {output_path}")
     """
     Download a paper PDF from Sci-Hub.
@@ -166,14 +179,18 @@ async def download_scihub_pdf(pdf_url: str, output_path: str) -> str:
              - Error message with exception details if an error occurred
     """
     try:
-        result = await asyncio.to_thread(download_paper, pdf_url, output_path)
+        pdf_url = (pdf_url or "").strip()
+        output_path = (output_path or "").strip()
+        if "\x00" in pdf_url or "\x00" in output_path:
+            return "Invalid pdf_url or output_path: NUL characters are not allowed."
+        # output_path confinement is enforced in sci_hub_search._prepare_output_path.
+        result = download_paper(pdf_url, output_path)
         if isinstance(result, dict):
+            resolved_path = result.get("path", output_path)
             if result.get("success"):
-                resolved_path = result.get("path", output_path)
                 source_url = result.get("source_url", pdf_url)
                 return f"PDF successfully downloaded to {resolved_path} (source: {source_url})"
             error = result.get("error", "unknown error")
-            resolved_path = result.get("path", output_path)
             return f"Failed to download PDF to {resolved_path}. {error}"
 
         # Backward compatibility with older boolean return shape.
@@ -181,10 +198,10 @@ async def download_scihub_pdf(pdf_url: str, output_path: str) -> str:
             return f"PDF successfully downloaded to {output_path}"
         return f"Failed to download PDF to {output_path}"
     except Exception as e:
-        return f"An error occurred while downloading PDF: {str(e)}"
+        return f"An error occurred while downloading PDF: {e}"
 
-@mcp.tool()
-async def get_paper_metadata(doi: str) -> Dict[str, Any]:
+@mcp.tool
+def get_paper_metadata(doi: str) -> dict[str, Any]:
     logging.info(f"Getting metadata for paper with DOI: {doi}")
     """
     Get metadata information for a paper using its DOI.
@@ -205,7 +222,7 @@ async def get_paper_metadata(doi: str) -> Dict[str, Any]:
     """
     try:
         # First search for the paper by DOI
-        paper_info = await asyncio.to_thread(search_paper_by_doi, doi)
+        paper_info = search_paper_by_doi(doi)
         
         if paper_info.get('status') == 'success':
             # Extract and return metadata
@@ -220,7 +237,7 @@ async def get_paper_metadata(doi: str) -> Dict[str, Any]:
         else:
             return {"error": f"Could not find metadata for paper with DOI {doi}"}
     except Exception as e:
-        return {"error": f"An error occurred while getting metadata: {str(e)}"}
+        return {"error": f"An error occurred while getting metadata: {e}"}
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Sci-Hub MCP server")
@@ -252,11 +269,18 @@ def parse_args() -> argparse.Namespace:
 
 
 def configure_server(args: argparse.Namespace) -> None:
-    mcp.settings.host = args.host
-    mcp.settings.port = args.port
-    mcp.settings.streamable_http_path = _normalize_path(args.streamable_http_path)
-    mcp.settings.sse_path = _normalize_path(args.sse_path)
-    mcp.settings.message_path = _normalize_path(args.message_path, trailing_slash=True)
+    fastmcp.settings.host = args.host
+    fastmcp.settings.port = args.port
+    fastmcp.settings.streamable_http_path = _normalize_path(args.streamable_http_path)
+    fastmcp.settings.sse_path = _normalize_path(args.sse_path)
+    fastmcp.settings.message_path = _normalize_path(args.message_path, trailing_slash=True)
+
+
+async def _run_sse_mounted(args: argparse.Namespace) -> None:
+    sse_app = mcp.http_app(transport="sse", path=_normalize_path(args.sse_path))
+    app = Starlette(routes=[Mount(_normalize_path(args.mount_path), app=sse_app)])
+    config = uvicorn.Config(app, host=args.host, port=args.port)
+    await uvicorn.Server(config).serve()
 
 
 def main() -> None:
@@ -268,11 +292,13 @@ def main() -> None:
         args.transport,
         args.host,
         args.port,
-        mcp.settings.streamable_http_path,
+        fastmcp.settings.streamable_http_path,
     )
     try:
-        if args.transport == "sse":
-            mcp.run(transport="sse", mount_path=args.mount_path)
+        if args.transport == "sse" and args.mount_path:
+            asyncio.run(_run_sse_mounted(args))
+        elif args.transport == "sse":
+            mcp.run(transport="sse")
         else:
             mcp.run(transport=args.transport)
     except (KeyboardInterrupt, asyncio.CancelledError):
